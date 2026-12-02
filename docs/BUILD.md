@@ -368,10 +368,12 @@ inferred and needs a yes, and any brief warnings. Merging the pull request is th
 ## 8. Production (P8, idea mode)
 
 - About a minute after the merge: `npm run qa -- --url https://<id>.<subdomain>.workers.dev` from the site
-  (`--launch` is for launch mode). The gate loads a page once more after a timeout or a network error, and runs
-  Lighthouse once more when the page didn't load or an audit's fetch failed (robots.txt, in the case seen); each
-  retry is printed as `retry` and kept in `qa-output/report.json`. A fault that happens twice still fails. The retry
-  rules are unit-tested; a retry inside a real QA run is *untested*.
+  (`--launch` is for launch mode). The gate loads a page once more after a timeout or a network error, or 30 s
+  later when the edge hasn't caught up (Cloudflare's "There is nothing here yet" page, or a 404 for a file the build
+  has: a new Worker's first minutes on workers.dev; at most three such waits a run), and runs Lighthouse once more
+  when the page didn't load or an audit's fetch failed (robots.txt, in the case seen); each retry is printed as
+  `retry` and kept in `qa-output/report.json`. A fault that happens twice still fails. The retry rules are
+  unit-tested; a retry inside a real QA run is *untested*.
 - Ask the owner to send one real lead from their phone. Turnstile is real on production, so the agent can't.
   Confirm the row in `/admin` or D1.
 
