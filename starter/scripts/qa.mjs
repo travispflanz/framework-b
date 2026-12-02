@@ -21,7 +21,7 @@
 // token with a Service Auth policy on the site's previews application), every request to the URL's own host
 // carries the token headers. Requests to any other host (the Turnstile script, for example) never do.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import * as chromeLauncher from "chrome-launcher";
@@ -56,7 +56,8 @@ const designDoc = existsSync("DESIGN.md") ? readFileSync("DESIGN.md", "utf8").to
 const composition = existsSync("src/styles/design.json") ? JSON.parse(readFileSync("src/styles/design.json", "utf8")).composition : { phoneBudget: 6, motion: "none" };
 const { check, results, failed } = checker();
 mkdirSync(OUT, { recursive: true });
-// One retry after a network failure (scripts/lib/qa-retry.mjs); each is printed and kept in report.json.
+// One retry after a network failure or the edge's 404s (scripts/lib/qa-retry.mjs); each is printed and kept in
+// report.json.
 const retries = [];
 const retried = (what) => { retries.push(what); console.log(`  retry ${what}`); };
 
@@ -79,6 +80,16 @@ const files = htmlFiles(DIST);
 const contentSlugs = existsSync("src/content") ? readdirSync("src/content").filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)) : [];
 const onRequest = DIST === "dist/client" ? ["/", "/privacy", "/contact", ...contentSlugs.filter((s) => !["home", "privacy", "not-found", "contact"].includes(s)).map((s) => `/${s}`)] : [];
 const pages = [...new Set([...onRequest, ...files.map(pagePath)])].filter((p) => p !== "/404");
+// A file the build has (an /_astro bundle, an image): a 404 for one is the edge catching up, not the site, so the page
+// is loaded once more (scripts/lib/qa-retry.mjs).
+const inBuild = (pathname) => {
+  try {
+    return statSync(join(DIST, decodeURIComponent(pathname))).isFile();
+  } catch {
+    return false;
+  }
+};
+const load = (page, url, note = retried) => gotoWithRetry(page, url, { waitUntil: "load" }, note, { inBuild });
 
 for (const file of files) {
   const html = readFileSync(file, "utf8");
@@ -258,7 +269,8 @@ try {
       const errors = [];
       page.on("console", (m) => ownConsoleError(m) && errors.push(consoleErrorText(m)));
       page.on("pageerror", (e) => errors.push(e.message));
-      const res = await gotoWithRetry(page, base + path, { waitUntil: "load" }, retried);
+      // A retried load starts its console errors over: the first load's belong to the page the edge answered.
+      const res = await load(page, base + path, (what) => { retried(what); errors.length = 0; });
       await page.waitForTimeout(1500); // let Turnstile and late layout settle (Turnstile keeps a connection open, so no networkidle)
       const tag = `${path} @${width}`;
       check(`page ${tag}: loads`, res?.ok(), String(res?.status()));
@@ -400,7 +412,7 @@ try {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce", isMobile: true, hasTouch: true });
     await auth.playwright(context);
     const page = await context.newPage();
-    await gotoWithRetry(page, base + "/", { waitUntil: "load" }, retried);
+    await load(page, base + "/");
     await page.waitForTimeout(800);
     const m = await page.evaluate(() => ({
       height: document.documentElement.scrollHeight,
@@ -460,7 +472,7 @@ try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await auth.playwright(context);
     const page = await context.newPage();
-    await gotoWithRetry(page, base + "/", { waitUntil: "load" }, retried);
+    await load(page, base + "/");
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight / 2));
     await page.waitForTimeout(300);
     const running = await page.evaluate(() => document.getAnimations().filter((a) => !String(a.animationName || "").startsWith("turnstile")).length);
@@ -473,7 +485,7 @@ try {
     const moving = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await auth.playwright(moving);
     const mp = await moving.newPage();
-    await gotoWithRetry(mp, base + "/", { waitUntil: "load" }, retried);
+    await load(mp, base + "/");
     const mm = await mp.evaluate(() => {
       const scroll = document.getAnimations().filter((a) => a.timeline && a.timeline.constructor.name !== "DocumentTimeline");
       const fades = scroll.filter((a) => (a.effect?.target?.textContent || "").trim() && a.effect.getKeyframes().some((k) => k.opacity !== undefined && Number(k.opacity) < 1));
@@ -557,7 +569,7 @@ try {
         const page = await pptr.newPage();
         await auth.puppeteer(page);
         await page.setViewport({ width, height });
-        await gotoWithRetry(page, `${base}${path}#${marker}`, { waitUntil: "load" }, retried);
+        await load(page, `${base}${path}#${marker}`);
         await new Promise((r) => setTimeout(r, 1500));
         const r = await impeccable(["--cdp", String(chrome.port), "--target", marker]);
         writeFileSync(join(OUT, `impeccable-${(path.slice(1) || "home").replace(/\//g, "_")}-${width}.json`), JSON.stringify(r.findings, null, 2));

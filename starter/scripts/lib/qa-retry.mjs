@@ -3,20 +3,76 @@
 // loads Turnstile from Cloudflare), and Lighthouse's robots-txt audit, while robots.txt answered 200 in under a second
 // and three more Lighthouse runs on the page passed it. A real fault happens again on the retry and still fails;
 // every retry is printed, so a flaky page is seen.
+//
+// The edge, too: a Worker's first minute or two on workers.dev. The live self-test's editing site (2026-12-02) passed
+// its health check 21 s after the deploy, then, 54 to 75 s after it, got Cloudflare's own "There is nothing here yet"
+// page for / at one width and 404s for two of the build's own /_astro files on another page, while every other load
+// of the same pages passed. So a load that met Cloudflare's placeholder, or a 404 for a file the build has, is loaded
+// once more after a pause. A site's own 404 page and a file the build lacks are the site's answer and are not retried.
 
 // A page load that failed on the way (a timeout or a network error), not a page that answered.
 export const isTransientLoadError = (e) => e?.name === "TimeoutError" || /Timeout \d+ms exceeded|net::ERR_/.test(String(e?.message || ""));
 
 const firstLine = (s) => String(s || "").split("\n")[0].trim();
 
-// page.goto, loaded once more after a transient failure; `note` hears about the retry.
-export async function gotoWithRetry(page, url, options, note = () => {}) {
+// Cloudflare's placeholder for a hostname its edge doesn't route yet (seen on a new Worker's workers.dev address).
+export const isEdgePlaceholder = (status, body) =>
+  status === 404 && /There is nothing here yet/i.test(body || "") && /may take some time/i.test(body || "");
+
+// How long to wait before loading a page again after the edge's 404s: the self-test's ran on for at least 54 s after
+// a passing health check, so the retry waits half a minute more.
+export const EDGE_WAIT = 30_000;
+
+// Listens to a page's responses (Playwright or Puppeteer) while it loads: same-origin 404s that are Cloudflare's
+// placeholder or a file the build has (`inBuild(pathname)`). `settle()` returns the reasons and starts over.
+function watchEdge(page, url, inBuild) {
+  if (typeof page?.on !== "function") return { settle: async () => [], stop: () => {} };
+  const origin = new URL(url).origin;
+  let seen = [];
+  let pending = [];
+  const listen = (r) => {
+    if (r.status() !== 404) return;
+    let where;
+    try { where = new URL(r.url()); } catch { return; }
+    if (where.origin !== origin) return;
+    if (inBuild(where.pathname)) { seen.push(`${where.pathname} answered 404 but is in the build`); return; }
+    pending.push(Promise.resolve().then(() => r.text()).then((body) => {
+      if (isEdgePlaceholder(404, body)) seen.push(`${where.pathname} answered Cloudflare's "There is nothing here yet"`);
+    }).catch(() => {}));
+  };
+  page.on("response", listen);
+  return {
+    async settle() {
+      await Promise.all(pending);
+      const out = [...new Set(seen)];
+      seen = [];
+      pending = [];
+      return out;
+    },
+    stop: () => (typeof page.off === "function" ? page.off("response", listen) : page.removeListener?.("response", listen)),
+  };
+}
+
+// page.goto, loaded once more after a transient failure or the edge's 404s (above); `note` hears about the retry,
+// before the second load, so a caller can drop what it collected from the first. One retry, whatever the reason.
+export async function gotoWithRetry(page, url, options, note = () => {}, { inBuild = () => false, wait = EDGE_WAIT } = {}) {
+  const edge = watchEdge(page, url, inBuild);
   try {
+    let res;
+    try {
+      res = await page.goto(url, options);
+    } catch (e) {
+      if (!isTransientLoadError(e)) throw e;
+      note(`${url}: ${firstLine(e.message)}; loading it once more`);
+      return await page.goto(url, options);
+    }
+    const why = await edge.settle();
+    if (!why.length) return res;
+    note(`${url}: ${why.join("; ")}; loading it once more in ${Math.round(wait / 1000)} s`);
+    await new Promise((r) => setTimeout(r, wait));
     return await page.goto(url, options);
-  } catch (e) {
-    if (!isTransientLoadError(e)) throw e;
-    note(`${url}: ${firstLine(e.message)}; loading it once more`);
-    return page.goto(url, options);
+  } finally {
+    edge.stop();
   }
 }
 
