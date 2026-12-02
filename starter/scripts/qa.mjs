@@ -21,7 +21,7 @@
 // token with a Service Auth policy on the site's previews application), every request to the URL's own host
 // carries the token headers. Requests to any other host (the Turnstile script, for example) never do.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import * as chromeLauncher from "chrome-launcher";
@@ -36,7 +36,7 @@ import { leftoverPlaceholders, PLACEHOLDER, unwritten } from "./lib/style-guide.
 import { readInputs, STAMP, staleInputs } from "./lib/style-guide-stamp.mjs";
 import { FILE as RESEARCH, unwrittenLenses } from "./lib/design-research.mjs";
 import { approvedClaims, ownerWording } from "./lib/product.mjs";
-import { gotoWithRetry, transientAudits } from "./lib/qa-retry.mjs";
+import { edgeBudget, gotoWithRetry, inBuildOf, transientAudits } from "./lib/qa-retry.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => {
@@ -81,15 +81,10 @@ const contentSlugs = existsSync("src/content") ? readdirSync("src/content").filt
 const onRequest = DIST === "dist/client" ? ["/", "/privacy", "/contact", ...contentSlugs.filter((s) => !["home", "privacy", "not-found", "contact"].includes(s)).map((s) => `/${s}`)] : [];
 const pages = [...new Set([...onRequest, ...files.map(pagePath)])].filter((p) => p !== "/404");
 // A file the build has (an /_astro bundle, an image): a 404 for one is the edge catching up, not the site, so the page
-// is loaded once more (scripts/lib/qa-retry.mjs).
-const inBuild = (pathname) => {
-  try {
-    return statSync(join(DIST, decodeURIComponent(pathname))).isFile();
-  } catch {
-    return false;
-  }
-};
-const load = (page, url, note = retried) => gotoWithRetry(page, url, { waitUntil: "load" }, note, { inBuild });
+// is loaded once more, at most EDGE_RETRIES times a run (scripts/lib/qa-retry.mjs).
+const inBuild = inBuildOf(DIST);
+const edge = edgeBudget();
+const load = (page, url, note = retried) => gotoWithRetry(page, url, { waitUntil: "load" }, note, { inBuild, budget: edge });
 
 for (const file of files) {
   const html = readFileSync(file, "utf8");
